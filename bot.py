@@ -33,9 +33,17 @@ TOTAL_STOCKS = 100
 THRESHOLDS = [3.0, 5.0]          # % daily move levels that trigger an alert
 UNIVERSE_REFRESH_DAYS = 7        # rebuild the top-100 list once a week
 MAX_SEEN_NEWS = 5000             # how many news ids to remember
+RUN_BUDGET_SECONDS = 7 * 60     # stop working before GitHub's job time limit
+MAX_NEWS_PER_RUN = 30            # newest first; the rest wait for the next run
+NEWS_MAX_AGE_HOURS = 6           # older items are skipped (prevents floods of stale news)
 MAX_CONTENT_CHARS = 1500         # max length of each news item's text (Telegram limit is 4096)
 STATE_FILE = "state.json"
 NY = ZoneInfo("America/New_York")
+START_TIME = time.monotonic()
+
+
+def time_left():
+    return RUN_BUDGET_SECONDS - (time.monotonic() - START_TIME)
 
 TOKEN = os.environ["TELEGRAM_TOKEN"]
 CHAT_ID = os.environ["CHAT_ID"]
@@ -172,7 +180,11 @@ def refresh_universe_if_needed(state):
     universe = build_universe()
     if not universe:
         return info["tickers"] if info else {}
+    old = (info or {}).get("tickers") or {}
     state["universe"] = {"date": today.isoformat(), "tickers": universe}
+    save_state(state)
+    if set(universe) == set(old):
+        return universe                      # same list -> no message
 
     lines = []
     for sector in CANDIDATES:
@@ -281,7 +293,7 @@ def fetch_article_text(url):
                           "(KHTML, like Gecko) Chrome/124.0 Safari/537.36",
             "Accept-Language": "en-US,en;q=0.9",
         })
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=6) as r:
             raw = r.read(3_000_000).decode("utf-8", errors="ignore")
     except Exception as e:
         print("article fetch failed", url[:80], e)
@@ -303,8 +315,12 @@ def fetch_article_text(url):
     return shorten("\n\n".join(out), MAX_CONTENT_CHARS)
 
 
+class TranslationError(Exception):
+    pass
+
+
 def translate_he(text):
-    """English -> Hebrew with Google Translate's free endpoint. Falls back to the original."""
+    """English -> Hebrew via Google Translate's free endpoint. Raises TranslationError on failure."""
     if not text:
         return text
     pieces, buf = [], ""
@@ -319,7 +335,7 @@ def translate_he(text):
     result = []
     for piece in pieces:
         translated = None
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 data = urllib.parse.urlencode({
                     "client": "gtx", "sl": "auto", "tl": "iw", "dt": "t", "q": piece,
@@ -327,15 +343,16 @@ def translate_he(text):
                 req = urllib.request.Request(
                     "https://translate.googleapis.com/translate_a/single",
                     data=data, headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(req, timeout=15) as r:
+                with urllib.request.urlopen(req, timeout=10) as r:
                     payload = json.load(r)
                 translated = "".join(seg[0] for seg in payload[0] if seg and seg[0])
                 break
             except Exception as e:
                 print("translate failed", attempt, e)
-                time.sleep(2 * (attempt + 1))
-        result.append(translated if translated else piece)
-        time.sleep(0.3)
+                time.sleep(1.5)
+        if not translated:
+            raise TranslationError("translation unavailable")
+        result.append(translated)
     return "".join(result).strip()
 
 
@@ -350,18 +367,32 @@ def parse_news_item(item):
     summary = clean_text(c.get("summary") or c.get("description") or "")
     if summary == (title or "").strip():
         summary = ""
-    return nid, title, link, publisher, summary
+    published = None
+    try:
+        if c.get("pubDate") or c.get("displayTime"):
+            published = dt.datetime.fromisoformat(
+                (c.get("pubDate") or c.get("displayTime")).replace("Z", "+00:00"))
+        elif c.get("providerPublishTime"):
+            published = dt.datetime.fromtimestamp(int(c["providerPublishTime"]), dt.timezone.utc)
+    except Exception:
+        published = None
+    return nid, title, link, publisher, summary, published
 
 
 def build_news_block(item):
     """Turn one news item into a Hebrew Telegram block (no links)."""
-    title, link, pub, summary, tks = item
+    title, link, pub, summary, tks, _published = item
+    if time_left() < 30:
+        return None
     body = fetch_article_text(link)
     if len(body) < len(summary):             # article blocked/too short -> use Yahoo summary
         body = summary
     body = shorten(body, MAX_CONTENT_CHARS)
-    title_he = translate_he(title)
-    body_he = translate_he(body) if body else ""
+    try:
+        title_he = translate_he(title)
+        body_he = translate_he(body) if body else ""
+    except TranslationError:
+        return None                          # not sent now, will be retried next run
     block = f"🔹 <b>{', '.join(tks)}</b>\n<b>{html.escape(title_he)}</b>"
     if body_he:
         block += f"\n{html.escape(body_he)}"
@@ -373,39 +404,61 @@ def build_news_block(item):
 def check_news(state, universe):
     seen_list = state.get("seen_news", [])
     seen = set(seen_list)
-    new_items = {}  # id -> [title, link, publisher, summary, [tickers]]
+    new_items = {}  # id -> [title, link, publisher, summary, [tickers], published]
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=NEWS_MAX_AGE_HOURS)
+    stale = []
 
     for t in universe:
+        if time_left() < 4 * 60:            # keep time for translating and sending
+            print("time budget: stopped collecting news at", t)
+            break
         try:
             items = yf.Ticker(t).news or []
         except Exception as e:
             print("news failed", t, e)
             continue
         for it in items:
-            nid, title, link, pub, summary = parse_news_item(it)
+            nid, title, link, pub, summary, published = parse_news_item(it)
             if not nid or not title or nid in seen:
+                continue
+            if published and published < cutoff:
+                stale.append(nid)            # too old: remember it, never send it
                 continue
             if nid in new_items:
                 if t not in new_items[nid][4]:
                     new_items[nid][4].append(t)
             else:
-                new_items[nid] = [title, link, pub, summary, [t]]
+                new_items[nid] = [title, link, pub, summary, [t], published]
 
-    state["seen_news"] = (seen_list + list(new_items))[-MAX_SEEN_NEWS:]
+    def remember(ids):
+        seen_list.extend(i for i in ids if i not in seen)
+        seen.update(ids)
+        state["seen_news"] = seen_list[-MAX_SEEN_NEWS:]
+
+    remember(stale)
 
     # First run: just remember existing news so you don't get flooded with old items.
     if not state.get("news_seeded"):
         state["news_seeded"] = True
+        remember(list(new_items))
         send("✅ הבוט פעיל. מעכשיו תקבל התראות על תנועות חדות וחדשות על המניות ברשימה.")
         return
 
-    items = list(new_items.values())
-    if not items:
+    oldest = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+    ordered = sorted(new_items.items(), key=lambda kv: kv[1][5] or oldest, reverse=True)
+    batch = ordered[:MAX_NEWS_PER_RUN]
+    if not batch:
         return
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        blocks = list(pool.map(build_news_block, items))
-    for block in blocks:                     # one news item per message, easy to read
-        send(f"📰 <b>חדשות</b>\n\n{block}")
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        blocks = list(pool.map(lambda kv: build_news_block(kv[1]), batch))
+
+    # send oldest first, so the chat reads in chronological order
+    for (nid, _item), block in reversed(list(zip(batch, blocks))):
+        if block is None or time_left() < 10:
+            continue                         # not marked as seen -> retried next run
+        if send(f"📰 <b>חדשות</b>\n\n{block}"):
+            remember([nid])
+            save_state(state)
         time.sleep(1)
 
 
@@ -422,7 +475,7 @@ def main():
             step(state, universe)
         except Exception as e:
             print(f"{step.__name__} failed:", e)
-    save_state(state)
+        save_state(state)
 
 
 if __name__ == "__main__":
